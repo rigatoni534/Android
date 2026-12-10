@@ -6,6 +6,8 @@
 //
 //	fwprep install -firmware DIR -root DIR -ikernel PATH   all of it (what the app runs)
 //	fwprep cache [-from SRC | -patch-only] DIR               the shared cache (cache.go)
+//	fwprep pac [-cache] DIR                                   PAuth rewritten, for a processor
+//	                                                         without it (pac.go)
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep data -root DIR -ikernel PATH [-lockscreen]        the Data volume's restore leftovers
 //	                                                         (data.go; scripts/prepare-data.sh)
@@ -38,6 +40,8 @@ func main() {
 		err = extractCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
+	case "pac":
+		err = pacCmd(os.Args[2:])
 	case "registry":
 		err = registryCmd(os.Args[2:])
 	case "data":
@@ -57,11 +61,12 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH
+	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-pac auto|on|off]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] DIR
+       fwprep pac [-cache] DIR
        fwprep registry DEVICETREE OUT.bin
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR`)

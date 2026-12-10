@@ -27,9 +27,14 @@ func install(args []string) error {
 	root := fl.String("root", "", "the root to make")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
+	pacMode := fl.String("pac", "auto", "rewrite PAuth instructions (pac.go): on, off, or auto, where this processor lacks PAuth")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
+	}
+	pac, err := pacWanted(*pacMode)
+	if err != nil {
+		return err
 	}
 	img := func(name string) string { return filepath.Join(*firmware, name) }
 	if err := os.RemoveAll(*root); err != nil {
@@ -62,9 +67,19 @@ func install(args []string) error {
 	}
 
 	step("cache")
-	if err := prepareCache(filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"),
+	if err := prepareCache(filepath.Join(*root, cacheDir),
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
+	}
+
+	// A processor without pointer authentication: the cache and the root's Mach-Os rewritten.
+	if pac {
+		step("pac")
+		var c pacCounts
+		if err := rewriteRootPAC(*root, &c, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
+			return fmt.Errorf("pac: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "pac:", c.String())
 	}
 
 	step("registry")

@@ -34,8 +34,12 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 ## Requirements
 
-- An arm64 Android device with Armv8.3 (LSE, RCpc, JSCVT, PAuth), Linux 5.13 or later,
-  8 GB of memory and 50 GB of free storage. The emulator works too, drawing on the CPU.
+- An arm64 Android device with LSE atomics and RCpc, 8 GB of memory and 50 GB of free
+  storage. With pointer authentication (Armv8.3 PAuth), Linux 5.13 or later, to switch its
+  keys off. Without it (Armv8.2 and earlier) an older kernel will do: the firmware's code is
+  rewritten for the processor as it is prepared, and `ikernel` emulates what is left
+  ([Without pointer authentication](#without-pointer-authentication); experimental). The
+  emulator works too, drawing on the CPU.
 - To build: a Mac with Xcode (the iOS SDK builds the parts that run inside iOS), the
   Android SDK (platform 36, build-tools) and NDK 29, CMake and Ninja, a JDK, Go and Python 3
   ([`uv`](https://github.com/astral-sh/uv) for `fw/isa_census.py`); for the scripts that
@@ -121,6 +125,38 @@ the screen without a copy, at the screen's refresh rate. An app built after
 carries the GPU's host and starts it itself; without them, or on a device without such
 a GPU, iOS draws on the CPU. What the parts are, how to build, boot, test and measure
 is in [gpu/README.md](gpu/README.md).
+
+## Without pointer authentication
+
+iOS's arm64e code signs and authenticates pointers with Armv8.3's PAuth instructions.
+Where the processor has them, `ikernel` switches the keys off, and the instructions leave
+pointers as they are. A processor without them (Armv8.0 to 8.2: Cortex-A55, A76, A78, X1 and
+their kin) runs those in the HINT space (`pacibsp`, `autibsp`, …) as NOPs, which is the
+same thing, but stops at every other one. **Experimental: this has not booted iOS on
+such a device yet.**
+
+- **`fwprep pac`** rewrites them, once, into the Armv8.0 instruction that does the same with
+  the keys off: `retab` becomes `ret`, `braa x16, x17` becomes `br x16`, `autia` becomes
+  `nop`, `ldraa` becomes `ldr` or `ldur`, `pacga` becomes `eor`. It changes only the
+  instructions found through each image's sections, in the shared cache and in every arm64e
+  Mach-O of the root. In the cache, the stubs that belong to no image are rewritten too
+  (exact words only). `fwprep install` runs it where the processor lacks PAuth
+  (`-pac auto`, the default; `on` and `off` force it); on a root made elsewhere, run
+  `fwprep pac ROOT`. It can run again on the same root, and prints what it rewrote and
+  what it left on stderr (`files/fwprep.log`).
+- **`ikernel`'s SIGILL handler** (`kernel/insn_emu.h`) emulates what is left: the forms
+  with no one-instruction stand-in (`ldraa` far from its base, `pacga` with SP), `fjcvtzs`
+  (JSCVT, used by JavaScriptCore), the Armv8.4 `ldapur`/`stlur` loads and stores (LRCPC2),
+  and code that `fwprep pac` never saw (code made at run time, and apps from outside the
+  firmware). In the shared cache, a site with a one-instruction stand-in is patched in the
+  process's copy, so it traps only once. `ikernel.log` shows the first sites it emulates,
+  then every power of two.
+- `pacga` computes a real code with a key that cannot be switched off. Both stand-ins
+  compute `Xn ^ Xm` instead, so a code made in one place matches a code checked in
+  another. A real code has its low 32 bits clear; this one does not.
+
+`tests/host/insntest.cpp` tests the emulation on any machine, and against the processor's
+own `fjcvtzs` on an Armv8.3 one; `go test` in `tools/fwprep` tests the rewriting.
 
 ## The app
 
@@ -264,6 +300,7 @@ to a cache prepared before (`work/cache/24B156`, or a device's
 | --- | --- |
 | `kernel/` | `ikernel` (C++20, static, Android arm64) |
 | `kernel/entry.S`, `signals.cpp` | entering guest code; the signal path (x18 and TPIDR_EL0 switching) |
+| `kernel/insn_emu.h` | what a processor without PAuth, JSCVT or LRCPC2 lacks, emulated on SIGILL |
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, dyld, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, sysctl, proc_info; Mach traps |
 | `kernel/ipc.cpp`, `mig.cpp` | ports, rights, messages, port sets, timers; MIG routines of kernel objects |
@@ -272,7 +309,7 @@ to a cache prepared before (`work/cache/24B156`, or a device's
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
 | `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`) |
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
-| `tools/fwprep/` | the firmware's preparation (Go), on the device and on a computer alike: the images out of the AEA archives, the shared cache (`cache.go`), the IOKit registry from the device tree (`registry.go`), the Data volume (`data.go`); `scripts/build-fwprep.sh` builds it for Android and for this machine |
+| `tools/fwprep/` | the firmware's preparation (Go), on the device and on a computer alike: the images out of the AEA archives, the shared cache (`cache.go`), PAuth rewritten for a processor without it (`pac.go`), the IOKit registry from the device tree (`registry.go`), the Data volume (`data.go`); `scripts/build-fwprep.sh` builds it for Android and for this machine |
 | `tools/` | also `panel.py` (panel and audio link client), `gen_logo.py` |
 | `guest/audio/` | the speaker's driver, loaded by iOS's audio server (built with the iOS SDK, arm64e) |
 | `guest/installer/` | the IPA installer's daemon inside iOS (`scripts/build-installer.sh`) |
@@ -280,7 +317,7 @@ to a cache prepared before (`work/cache/24B156`, or a device's
 | `app/` | the Android app |
 | `scripts/` | build, run, boot, demo, tests; `device.sh` says where iOS lives on the device (`IDROID_TARGET=shell` or `app`) |
 | `tests/guest/` | test programs that run as iOS processes (built with the iOS SDK, arm64e) |
-| `tests/host/` | tests of `ikernel`'s own parts, run on the device |
+| `tests/host/` | tests of `ikernel`'s own parts, run on the device (`insntest.cpp` anywhere) |
 | `site/` | the website, [idroid.run](https://idroid.run/), published to GitHub Pages by `.github/workflows/site.yml` on a push to `main` |
 | `spikes/p0probe.c` | checks what a host allows (seccomp traps, PAuth keys, …) |
 | `work/` (ignored) | firmware, root file system, prepared cache; under `work/src`, Apple's open sources (for reference; `kernel/gen/` was made from the tables of [xnu](https://github.com/apple-oss-distributions/xnu) at `xnu-12377.1.9`) and the reims-vgpu and metal2vulkan working copies |

@@ -23,10 +23,11 @@ final class FirmwareInstall {
     /**
      * The steps fwprep reports, with their weight in the whole (bytes it writes, or the
      * like): the System volume and the cryptex are what take the time. The two sizes are
-     * this firmware's (FirmwareDownload's build).
+     * this firmware's (FirmwareDownload's build). "pac" is only on a processor without
+     * pointer authentication (tools/fwprep/pac.go).
      */
-    private static final String[] STEPS = {"system", "cryptex", "cache", "registry", "data"};
-    private static final long[] WEIGHTS = {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L};
+    private static final String[] STEPS = {"system", "cryptex", "cache", "pac", "registry", "data"};
+    private static final long[] WEIGHTS = {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 1_000_000_000L, 10_000_000L, 300_000_000L};
     static final long TOTAL;
     static {
         long t = 0;

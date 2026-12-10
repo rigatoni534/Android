@@ -18,6 +18,7 @@
     <string name="device_body">iOS 直接在这台设备的处理器上运行，需要：</string>
     <string name="device_cpu">处理器</string>
     <string name="device_cpu_ok">64 位 ARM，支持 iOS 用到的指令</string>
+    <string name="device_cpu_nopac">64 位 ARM，不支持指针认证：准备固件时会为它改写 iOS 的代码。实验性功能。</string>
     <string name="device_cpu_bad">缺少：%1$s。iOS 无法在这个处理器上运行。</string>
     <string name="device_cpu_not64">不是 64 位 ARM 处理器，iOS 无法运行。</string>
     <string name="device_kernel">Linux 内核</string>
@@ -84,6 +85,7 @@
     <string name="install_system">正在解包系统</string>
     <string name="install_cryptex">正在解包共享缓存</string>
     <string name="install_cache">正在准备共享缓存</string>
+    <string name="install_pac">正在为这个处理器改写代码</string>
     <string name="install_registry">正在生成硬件描述</string>
     <string name="install_data">正在建立数据卷</string>
     <string name="install_start">开始准备</string>

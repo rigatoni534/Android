@@ -152,7 +152,12 @@ func applyCodePatches(b []byte) (int, error) {
 			}
 			if !same {
 				for i, w := range p.expect {
-					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
+					// In a cache `fwprep pac` went over, the word may be its rewrite.
+					have := le.Uint32(b[off+uint64(i)*4:])
+					if r, ok := pacRewrite(w); ok && have == r {
+						continue
+					}
+					if have != w {
 						return done, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
@@ -243,21 +248,36 @@ func prepareCacheFile(path string) error {
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
 func mapFile(path string, fn func(b []byte) error) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	b, unmap, err := mmapShared(path)
 	if err != nil {
 		return err
+	}
+	defer unmap()
+	if len(b) < 0x200 {
+		return nil
+	}
+	return fn(b)
+}
+
+// mmapShared maps the file shared and writable, until unmap. An empty file is no bytes.
+func mmapShared(path string) (b []byte, unmap func(), err error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() < 0x200 {
-		return err
-	}
-	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	defer syscall.Munmap(b)
-	return fn(b)
+	if info.Size() == 0 {
+		return nil, func() {}, nil
+	}
+	b, err = syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, func() { syscall.Munmap(b) }, nil
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.

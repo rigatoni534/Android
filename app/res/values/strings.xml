@@ -20,6 +20,7 @@
     <string name="device_body">iOS runs directly on this device\'s processor. It needs:</string>
     <string name="device_cpu">Processor</string>
     <string name="device_cpu_ok">64-bit ARM with the instructions iOS uses</string>
+    <string name="device_cpu_nopac">64-bit ARM without pointer authentication: iOS\'s code is adapted to it as it is prepared. Experimental.</string>
     <string name="device_cpu_bad">Missing: %1$s. iOS cannot run on this processor.</string>
     <string name="device_cpu_not64">Not a 64-bit ARM processor. iOS cannot run on it.</string>
     <string name="device_kernel">Linux kernel</string>
@@ -86,6 +87,7 @@
     <string name="install_system">Unpacking the system</string>
     <string name="install_cryptex">Unpacking the shared cache</string>
     <string name="install_cache">Preparing the shared cache</string>
+    <string name="install_pac">Adapting the code to this processor</string>
     <string name="install_registry">Describing the hardware</string>
     <string name="install_data">Making the data volume</string>
     <string name="install_start">Prepare</string>

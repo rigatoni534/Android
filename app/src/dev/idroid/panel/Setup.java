@@ -36,8 +36,14 @@ final class Setup {
     static final long STORAGE_NEEDED = 50_000_000_000L;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
-    /** The processor's features ikernel needs (README): LSE atomics, RCpc, JSCVT, PAuth. */
-    private static final String[] CPU_FEATURES = {"atomics", "lrcpc", "jscvt", "paca", "pacg"};
+    /** The processor's features ikernel needs (README): LSE atomics, RCpc. */
+    private static final String[] CPU_FEATURES = {"atomics", "lrcpc"};
+    /**
+     * Pointer authentication (PAuth). Without it, fwprep rewrites iOS's code for the
+     * processor as it prepares the firmware, and ikernel emulates what is left, with
+     * FJCVTZS (JSCVT): tools/fwprep/pac.go, kernel/insn_emu.h.
+     */
+    private static final String[] PAC_FEATURES = {"paca", "pacg"};
 
     private Setup() { }
 
@@ -70,11 +76,8 @@ final class Setup {
 
     // ---- the device ----
 
-    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
-    static String missingCpuFeatures() {
-        boolean arm64 = false;
-        for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
-        if (!arm64) return "";
+    /** The processor's features, from /proc/cpuinfo; null where it cannot be read. */
+    private static List<String> cpuFeatures() {
         List<String> have = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new FileReader("/proc/cpuinfo"))) {
             for (String line; (line = r.readLine()) != null; ) {
@@ -83,8 +86,18 @@ final class Setup {
                 break;
             }
         } catch (IOException e) {
-            return null;  // not to be told: do not stand in the way
+            return null;
         }
+        return have;
+    }
+
+    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
+    static String missingCpuFeatures() {
+        boolean arm64 = false;
+        for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
+        if (!arm64) return "";
+        List<String> have = cpuFeatures();
+        if (have == null) return null;  // not to be told: do not stand in the way
         StringBuilder missing = new StringBuilder();
         for (String f : CPU_FEATURES)
             if (!have.contains(f)) missing.append(missing.length() > 0 ? ", " : "").append(f);
@@ -95,8 +108,20 @@ final class Setup {
         return Os.uname().release;
     }
 
-    /** Linux 5.13 or later. */
+    /** Whether the processor has pointer authentication (where cpuinfo cannot be read: as if it had). */
+    static boolean hasPointerAuth() {
+        List<String> have = cpuFeatures();
+        if (have == null) return true;
+        for (String f : PAC_FEATURES) if (!have.contains(f)) return false;
+        return true;
+    }
+
+    /**
+     * Linux 5.13 or later where the processor has pointer authentication: ikernel switches its
+     * keys off (PR_PAC_SET_ENABLED_KEYS), which needs 5.13. Without it there are no keys to switch.
+     */
     static boolean kernelOk() {
+        if (!hasPointerAuth()) return true;
         String[] v = kernelRelease().split("[.-]");
         try {
             int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);

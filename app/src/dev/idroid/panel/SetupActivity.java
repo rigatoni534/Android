@@ -176,9 +176,10 @@ public final class SetupActivity extends Activity {
 
         String missing = Setup.missingCpuFeatures();
         ok &= missing == null;
-        item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
+        boolean pac = Setup.hasPointerAuth();
+        item(R.string.device_cpu, missing == null ? getString(pac ? R.string.device_cpu_ok : R.string.device_cpu_nopac)
                 : missing.isEmpty() ? getString(R.string.device_cpu_not64)
-                : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
+                : getString(R.string.device_cpu_bad, missing), missing != null ? RED : pac ? GREEN : AMBER);
 
         boolean kernel = Setup.kernelOk();
         ok &= kernel;
@@ -320,6 +321,7 @@ public final class SetupActivity extends Activity {
             case "system": return c.getString(R.string.install_system);
             case "cryptex": return c.getString(R.string.install_cryptex);
             case "cache": return c.getString(R.string.install_cache);
+            case "pac": return c.getString(R.string.install_pac);
             case "registry": return c.getString(R.string.install_registry);
             default: return c.getString(R.string.install_data);
         }

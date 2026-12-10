@@ -13,6 +13,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <asm/sigcontext.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "insn_emu.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -307,7 +309,9 @@ ThreadHost* thread_prepare() {
   if (sigaltstack(&ss, nullptr) != 0) fatal("sigaltstack");
   dump_signal_mask(SIG_UNBLOCK);
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
-  // pointer as it is and every AUT* passes, as the preprocessed cache expects.
+  // pointer as it is and every AUT* passes, as the preprocessed cache expects. A processor
+  // without PAuth refuses (EINVAL): `fwprep pac` rewrote the instructions, and what is left
+  // traps to emulate_missing, which does the same.
   if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0)
     ILOG(kLoad, "PR_PAC_SET_ENABLED_KEYS failed (no PAuth or kernel < 5.13)");
   return th;
@@ -511,6 +515,44 @@ bool emulate_sysreg(ucontext_t* uc) {
   return true;
 }
 
+// The FPSIMD record of a signal frame (always its first): v0..v31, 16 bytes each.
+const void* frame_vregs(ucontext_t* uc) {
+  auto* p = reinterpret_cast<uint8_t*>(uc->uc_mcontext.__reserved);
+  const uint8_t* end = p + sizeof uc->uc_mcontext.__reserved;
+  while (p + sizeof(_aarch64_ctx) <= end) {
+    auto* h = reinterpret_cast<_aarch64_ctx*>(p);
+    if (h->magic == 0 || h->size == 0 || h->size > static_cast<size_t>(end - p)) break;
+    if (h->magic == FPSIMD_MAGIC) return reinterpret_cast<fpsimd_context*>(p)->vregs;
+    p += h->size;
+  }
+  return nullptr;
+}
+
+// What this processor lacks of iOS's arm64e code (kernel/insn_emu.h): pointer
+// authentication where `fwprep pac` left it or never saw it, FJCVTZS, LDAPUR/STLUR. In the
+// shared cache, a site with a one-instruction stand-in gets it in this process's copy of the
+// page, so that it traps once (a cache fwprep did not rewrite); elsewhere (code made at run
+// time, whose protection write_code would change) every pass traps. Logged at first, then
+// at each power of two, to show where fwprep left too much.
+bool emulate_missing(ucontext_t* uc) {
+  auto& m = uc->uc_mcontext;
+  const uint64_t at = m.pc;
+  uint32_t w;
+  memcpy(&w, reinterpret_cast<const void*>(at), 4);
+  insn::Cpu c{reinterpret_cast<uint64_t*>(m.regs), reinterpret_cast<uint64_t*>(&m.sp),
+              reinterpret_cast<uint64_t*>(&m.pc), reinterpret_cast<uint64_t*>(&m.pstate), frame_vregs(uc)};
+  if (!insn::emulate(w, c)) return false;
+  static std::atomic<uint32_t> s_count{0};
+  const uint32_t n = s_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t r = insn::pac_rewrite(w);
+  const auto& cache = loader::g_cache;
+  const bool patched = r && cache.base && at >= cache.base && at - cache.base < cache.size && vm::write_code(at, &r, 4);
+  if (n <= 32 || (n & (n - 1)) == 0)
+    logf("ikernel: emulated %#010x at %#llx (%s): %u so far%s", w, (unsigned long long)at, g_exe_path, n,
+         patched ? ", patched" : "");
+  return true;
+}
+
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
@@ -613,7 +655,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
-      if (emulate_sysreg(uc)) return;
+      if (emulate_sysreg(uc) || emulate_missing(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
     case SIGTRAP:
