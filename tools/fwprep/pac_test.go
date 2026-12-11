@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -104,31 +106,45 @@ type fakeImage struct {
 	textOff     uint32 // the sections' offsets from the header
 	constOff    uint32
 	text, konst []uint32
+	fips        bool // a __TEXT,__fips_hmacs at 0xC00: the self-test hash of __text
+}
+
+func (f fakeImage) nsects() int {
+	if f.fips {
+		return 3
+	}
+	return 2
 }
 
 func (f fakeImage) header() []byte {
-	b := make([]byte, 32+72+2*80)
+	n := uint32(f.nsects())
+	b := make([]byte, 32+72+n*80)
 	p := binary.LittleEndian
 	p.PutUint32(b[0:], machoMagic64)
 	p.PutUint32(b[4:], cpuTypeARM64)
 	p.PutUint32(b[8:], cpuSubtypeARM64E)
 	p.PutUint32(b[12:], 6) // MH_DYLIB
 	p.PutUint32(b[16:], 1)
-	p.PutUint32(b[20:], 72+2*80)
+	p.PutUint32(b[20:], 72+n*80)
 	seg := b[32:]
 	p.PutUint32(seg[0:], lcSegment64)
-	p.PutUint32(seg[4:], 72+2*80)
+	p.PutUint32(seg[4:], 72+n*80)
 	copy(seg[8:], "__TEXT")
 	p.PutUint64(seg[24:], f.vmaddr)
 	p.PutUint64(seg[32:], 0x2000)
 	p.PutUint32(seg[60:], 5)
-	p.PutUint32(seg[64:], 2)
-	for i, s := range []struct {
+	p.PutUint32(seg[64:], n)
+	type sect struct {
 		name  string
 		off   uint32
 		n     int
 		flags uint32
-	}{{"__text", f.textOff, len(f.text), 0x80000400}, {"__const", f.constOff, len(f.konst), 0}} {
+	}
+	sects := []sect{{"__text", f.textOff, len(f.text), 0x80000400}, {"__const", f.constOff, len(f.konst), 0}}
+	if f.fips {
+		sects = append(sects, sect{"__fips_hmacs", 0xC00, 8, 0})
+	}
+	for i, s := range sects {
 		sect := seg[72+i*80:]
 		copy(sect[0:], s.name)
 		copy(sect[16:], "__TEXT")
@@ -148,6 +164,10 @@ func (f fakeImage) write(b []byte, off int) {
 	}
 	for i, w := range f.konst {
 		binary.LittleEndian.PutUint32(b[off+int(f.constOff)+i*4:], w)
+	}
+	if f.fips {
+		text := b[off+int(f.textOff) : off+int(f.textOff)+len(f.text)*4]
+		copy(b[off+0xC00:], fipsHMAC(text))
 	}
 }
 
@@ -290,4 +310,50 @@ func TestRewriteMachOFiles(t *testing.T) {
 	sameWords(t, "fat arm64e __text", words(got, 0x2400, 2), []uint32{armNop, armRet})
 	got, _ = os.ReadFile(filepath.Join(root, "A.class"))
 	sameWords(t, "a Java class", words(got, 8, 1), []uint32{0xFF0F5FD6})
+}
+
+// corecrypto's self-test hash of its __text: made that of the rewritten code, in a fresh
+// image and in one an earlier fwprep rewrote leaving the hash as it was; a hash over
+// something else is left.
+func TestFIPSHash(t *testing.T) {
+	img := fakeImage{vmaddr: 0x100000000, textOff: 0x400, constOff: 0x800, fips: true,
+		text: []uint32{0xDAC10041, 0xD65F0FFF, 0xD503201F}, konst: []uint32{1}}
+	root := t.TempDir()
+	path := filepath.Join(root, "libcorecrypto.dylib")
+	b := make([]byte, 0x1000)
+	img.write(b, 0)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, wantFixed int64) {
+		t.Helper()
+		var c pacCounts
+		if err := rewriteMachOFile(path, []int64{0}, &c); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := os.ReadFile(path)
+		if !bytes.Equal(got[0xC00:0xC20], fipsHMAC(got[0x400:0x40C])) || c.fips.Load() != wantFixed {
+			t.Errorf("%s: hash %x, of the code %x; %d made right, want %d", what, got[0xC00:0xC20],
+				fipsHMAC(got[0x400:0x40C]), c.fips.Load(), wantFixed)
+		}
+	}
+	check("fresh", 1)
+	check("again", 0)
+
+	// As the first fwprep pac left it: rewritten code, the firmware's hash (one it knows).
+	b, _ = os.ReadFile(path)
+	orig, _ := hex.DecodeString("8161cfb88490c3d436b0d85932460afa4f90dc4cc9fb652aa4e6fbe090c6cef4")
+	copy(b[0xC00:], orig)
+	os.WriteFile(path, b, 0o644)
+	check("rewritten earlier", 1)
+
+	// A hash over something else: left.
+	b, _ = os.ReadFile(path)
+	copy(b[0xC00:], bytes.Repeat([]byte{7}, 32))
+	os.WriteFile(path, b, 0o644)
+	var c pacCounts
+	rewriteMachOFile(path, []int64{0}, &c)
+	if got, _ := os.ReadFile(path); !bytes.Equal(got[0xC00:0xC20], bytes.Repeat([]byte{7}, 32)) {
+		t.Errorf("a hash over something else was changed")
+	}
 }

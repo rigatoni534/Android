@@ -143,7 +143,10 @@ such a device yet.**
   (exact words only). `fwprep install` runs it where the processor lacks PAuth
   (`-pac auto`, the default; `on` and `off` force it); on a root made elsewhere, run
   `fwprep pac ROOT`. It can run again on the same root, and prints what it rewrote and
-  what it left on stderr (`files/fwprep.log`).
+  what it left on stderr (`files/fwprep.log`). corecrypto checks its own code at boot (a
+  FIPS self-test, launchd's boot task `fips`): its stored HMAC of its `__text` is made that
+  of the rewritten code. The app brings a cache an older `fwprep pac` rewrote up to date
+  before it boots (`.idroid-pac` in the cache's directory has the version).
 - **`ikernel`'s SIGILL handler** (`kernel/insn_emu.h`) emulates what is left: the forms
   with no one-instruction stand-in (`ldraa` far from its base, `pacga` with SP), `fjcvtzs`
   (JSCVT, used by JavaScriptCore), the Armv8.4 `ldapur`/`stlur` loads and stores (LRCPC2),

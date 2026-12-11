@@ -31,6 +31,7 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        pointerAuth(c, root);
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
         shallowFramebuffer(root);
@@ -62,6 +63,36 @@ final class GuestFiles {
             if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
         } catch (IOException e) {
             Log.w(TAG, "cannot set the framebuffer's depth", e);
+        }
+    }
+
+    /** What `fwprep pac` leaves in the cache's directory: its version (tools/fwprep/pac.go). */
+    private static final String PAC_VERSION = "2";
+
+    /**
+     * Where the processor lacks pointer authentication: the shared cache brought up to this
+     * fwprep's rewrite (`fwprep pac -cache`, which goes over a rewritten cache again and
+     * leaves PAC_VERSION in .idroid-pac). A root an earlier one rewrote had corecrypto's
+     * self-test hash left over changed code, and launchd stopped the boot. About a minute.
+     */
+    private static void pointerAuth(Context c, File root) {
+        if (Setup.hasPointerAuth()) return;
+        File cache = new File(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+        try {
+            File mark = new File(cache, ".idroid-pac");
+            if (mark.exists() && new String(readAll(mark), java.nio.charset.StandardCharsets.UTF_8).trim().equals(PAC_VERSION)) return;
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            if (!fwprep.exists()) return;
+            Process p = new ProcessBuilder(fwprep.getPath(), "pac", "-cache", cache.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-pac.log"))
+                    .start();
+            if (!p.waitFor(10, java.util.concurrent.TimeUnit.MINUTES)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep pac failed (files/fwprep-pac.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot bring the shared cache's rewrite up to date", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

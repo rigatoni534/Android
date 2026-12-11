@@ -3,6 +3,10 @@
 package main
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -52,13 +56,52 @@ import (
 // branch islands and stubs the cache builder adds) are code alone; there only the exact
 // words of stubs are rewritten: braa/brab x16, x17, braaz/brabz x16 and retaa/retab.
 //
+// corecrypto checks its own code at boot: launchd's boot task `fips` (/usr/libexec/
+// cc_fips_test) runs its FIPS self-test, which compares an HMAC-SHA256 (empty key) of
+// libcorecrypto's __TEXT,__text with the one stored in its __TEXT,__fips_hmacs, and launchd
+// stops the boot when they differ. Where an image's stored hash is that of its __text before
+// the rewrite, it is made that of its __text after. (Not every __fips_hmacs is: those of
+// libcorecrypto_noasm and _trace match nothing even in the firmware as it comes.)
+//
 // Rewriting is idempotent: what it writes matches none of the encodings it rewrites, so a
-// root can be gone over again (`fwprep pac`).
+// root can be gone over again (`fwprep pac`). It leaves pacVersion in the cache's directory
+// (pacMark), for the app to bring a root an older one rewrote up to date.
 
 const (
 	armNop = 0xD503201F
 	armRet = 0xD65F03C0
+
+	pacVersion = "2" // 2: corecrypto's self-test hash made right (fipsBeforePAC)
+	pacMark    = ".idroid-pac"
 )
+
+// fipsBeforePAC are stored self-test hashes over code as the firmware has it: that of
+// libcorecrypto in iOS 27.2.1 (24B156). A root that pacVersion 1 rewrote kept it over the
+// rewritten code; seen again, it is made right.
+var fipsBeforePAC = map[string]bool{
+	"8161cfb88490c3d436b0d85932460afa4f90dc4cc9fb652aa4e6fbe090c6cef4": true,
+}
+
+func fipsHMAC(text []byte) []byte {
+	m := hmac.New(sha256.New, nil)
+	m.Write(text)
+	return m.Sum(nil)
+}
+
+// fipsCheck says whether an image's stored self-test hash covers its __text as it is, or
+// as the firmware had it: one to make right after the rewrite.
+func fipsCheck(text, stored []byte) bool {
+	return text != nil && len(stored) == 32 &&
+		(bytes.Equal(fipsHMAC(text), stored) || fipsBeforePAC[hex.EncodeToString(stored)])
+}
+
+// fipsFix makes the stored hash that of the rewritten __text.
+func fipsFix(text, stored []byte, c *pacCounts) {
+	if h := fipsHMAC(text); !bytes.Equal(h, stored) {
+		copy(stored, h)
+		c.fips.Add(1)
+	}
+}
 
 // pacRewrite returns the Armv8.0 instruction that does what w does with the pointer-
 // authentication keys off, if w is a PAuth instruction outside the HINT space that one
@@ -138,13 +181,13 @@ func stubWord(w uint32) bool {
 
 type pacCounts struct {
 	rewritten, pac, jscvt, rcpc2 atomic.Int64
-	images, files                atomic.Int64
+	images, files, fips          atomic.Int64
 }
 
 func (c *pacCounts) String() string {
-	return fmt.Sprintf("rewrote %d instructions (%d cache images, %d files); left for ikernel to emulate: "+
-		"%d PAuth, %d FJCVTZS, %d LDAPUR/STLUR",
-		c.rewritten.Load(), c.images.Load(), c.files.Load(), c.pac.Load(), c.jscvt.Load(), c.rcpc2.Load())
+	return fmt.Sprintf("rewrote %d instructions (%d cache images, %d files), %d self-test hashes made right; "+
+		"left for ikernel to emulate: %d PAuth, %d FJCVTZS, %d LDAPUR/STLUR",
+		c.rewritten.Load(), c.images.Load(), c.files.Load(), c.fips.Load(), c.pac.Load(), c.jscvt.Load(), c.rcpc2.Load())
 }
 
 // rewriteCode rewrites the instructions in code, a run of whole instructions.
@@ -199,6 +242,7 @@ const (
 )
 
 type section struct {
+	seg, name  string
 	addr, size uint64
 	offset     uint32 // in the file, from the start of the Mach-O
 	code       bool
@@ -236,7 +280,8 @@ func sections(hdr []byte) (out []section, ok bool) {
 				flags := le.Uint32(p[64:])
 				t := flags & sectTypeMask
 				zero := t == sectZeroFill || t == sectGBZeroFill || t == sectThreadZeroFil
-				out = append(out, section{addr: le.Uint64(p[32:]), size: le.Uint64(p[40:]), offset: le.Uint32(p[48:]),
+				out = append(out, section{seg: cstr(p[16:32]), name: cstr(p[0:16]),
+					addr: le.Uint64(p[32:]), size: le.Uint64(p[40:]), offset: le.Uint32(p[48:]),
 					code: flags&sectInstructions != 0 && !zero})
 			}
 		}
@@ -366,7 +411,7 @@ func rewriteCachePAC(dir string, c *pacCounts, progress func(done, total int)) e
 	if progress != nil {
 		progress(int(count), int(count))
 	}
-	return nil
+	return os.WriteFile(filepath.Join(dir, pacMark), []byte(pacVersion+"\n"), 0o644)
 }
 
 func rewriteCacheImage(addr uint64, find func(uint64) *cacheRegion, c *pacCounts) error {
@@ -387,6 +432,8 @@ func rewriteCacheImage(addr uint64, find func(uint64) *cacheRegion, c *pacCounts
 		return fmt.Errorf("image at %#x: load commands not understood", addr)
 	}
 	c.images.Add(1)
+	var code [][]byte
+	var text, fips []byte
 	for _, s := range sects {
 		if s.size == 0 {
 			continue
@@ -398,6 +445,9 @@ func rewriteCacheImage(addr uint64, find func(uint64) *cacheRegion, c *pacCounts
 		sr.mu.Lock()
 		sr.covered = append(sr.covered, [2]uint64{s.addr, s.addr + s.size})
 		sr.mu.Unlock()
+		if s.seg == "__TEXT" && s.name == "__fips_hmacs" {
+			fips = sr.bytes(s.addr, s.size)
+		}
 		if !s.code || !sr.exec {
 			continue
 		}
@@ -405,7 +455,17 @@ func rewriteCacheImage(addr uint64, find func(uint64) *cacheRegion, c *pacCounts
 		if b == nil {
 			return fmt.Errorf("image at %#x: section at %#x past its mapping", addr, s.addr)
 		}
+		if s.seg == "__TEXT" && s.name == "__text" {
+			text = sr.bytes(s.addr, s.size)
+		}
+		code = append(code, b)
+	}
+	fixFIPS := fipsCheck(text, fips)
+	for _, b := range code {
 		rewriteCode(b, c)
+	}
+	if fixFIPS {
+		fipsFix(text, fips, c)
 	}
 	return nil
 }
@@ -472,10 +532,26 @@ func rewriteMachOFile(path string, starts []int64, c *pacCounts) error {
 		if !ok {
 			continue
 		}
+		var text, fips []byte
+		for _, s := range sects {
+			if s.size == 0 || uint64(s.offset)+s.size > uint64(len(m)) {
+				continue
+			}
+			switch {
+			case s.seg == "__TEXT" && s.name == "__text" && s.code:
+				text = m[s.offset : uint64(s.offset)+s.size]
+			case s.seg == "__TEXT" && s.name == "__fips_hmacs":
+				fips = m[s.offset : uint64(s.offset)+s.size]
+			}
+		}
+		fixFIPS := fipsCheck(text, fips)
 		for _, s := range sects {
 			if s.code && s.size > 0 && uint64(s.offset)+s.size <= uint64(len(m)) {
 				rewriteCode(m[s.offset:uint64(s.offset)+s.size&^3], c)
 			}
+		}
+		if fixFIPS {
+			fipsFix(text, fips, c)
 		}
 	}
 	c.files.Add(1)
